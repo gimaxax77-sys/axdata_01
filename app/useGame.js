@@ -1,4 +1,5 @@
 import { useRef, useState, useEffect, useCallback } from 'react';
+import { AppState, Platform } from 'react-native';
 import { createGameState } from '../system/core/gameState.mjs';
 import { createUnit } from '../system/core/units.mjs';
 import { earn } from '../system/core/economy.mjs';
@@ -20,6 +21,11 @@ import { loadRawSync, loadRawAsync, saveRaw, clearSave, saveBackup, loadBackupSy
 // 게임 상태 훅. 저장/복원 + 오프라인 보상 정산 + 방치 틱.
 const TICK_MS = 1000;
 const TICK_GAME_SEC = 24; // 실제 1초 = 게임 24초 (숫자가 눈에 보이게)
+// 방치만 하는 동안의 저장 간격(틱). 사용자가 뭔가 누르면(bump) 전처럼 다음 틱에 저장하고,
+// 앱이 뒤로 가거나 닫힐 때도 바로 저장한다. 강제 종료 때 잃는 것은 방치 수입 최대 10초뿐.
+// 절전(5틱)·백업(30틱) 주기와 맞물리게 5의 배수이자 30의 약수로 둔다.
+const SAVE_TICKS = 10;
+const BACKUP_TICKS = 30;
 
 // 운영 컨셉 선택 — 빌드/초기화 시점의 운영자 결정.
 //   · 웹    : HTML 셸이 globalThis.__ELDRIA_CONCEPT__ 주입(build-play.mjs scifi)
@@ -109,13 +115,22 @@ export function useGame() {
   // rev = "사용자 액션" 리렌더 신호. 방치 틱은 rev를 올리지 않아(아래) 비활성
   // 화면이 초당 리렌더되지 않는다(React.memo와 결합해 탭 렉 제거).
   const [rev, setRev] = useState(0);
-  const bump = useCallback(() => setRev((v) => (v + 1) % 1e9), []);
+  // 사용자 액션은 다음 틱에 저장한다(첫 틱도 저장 — 접속 정산분을 바로 남긴다).
+  const dirty = useRef(true);
+  const bump = useCallback(() => { dirty.current = true; setRev((v) => (v + 1) % 1e9); }, []);
   const [offline, setOffline] = useState(offlineRef.current);
   const [lastGain, setLastGain] = useState({ currency: 0, growth: 0 });
   // 웹은 이미 로드 완료. 네이티브는 AsyncStorage 하이드레이트 전까지 틱/저장 보류.
   const [hydrated, setHydrated] = useState(bootRaw.current !== null);
 
-  const save = useCallback(() => saveRaw(serialize(ref.current)), []);
+  const save = useCallback(() => { dirty.current = false; saveRaw(serialize(ref.current)); }, []);
+  // 본 저장과 백업을 같은 문자열로 한 번에(직렬화 1회).
+  const saveWithBackup = useCallback(() => {
+    dirty.current = false;
+    const str = serialize(ref.current);
+    saveRaw(str);
+    saveBackup(str);
+  }, []);
   const tickCount = useRef(0);
   const gainAcc = useRef({ currency: 0, growth: 0 }); // 절전 모드: 표시 갱신 사이 누적
 
@@ -151,7 +166,7 @@ export function useGame() {
       gainAcc.current.currency += ref.current.wallet.currency - before.currency;
       gainAcc.current.growth += ref.current.wallet.growth - before.growth;
       tickCount.current += 1;
-      // 절전 모드: 화면 갱신·저장을 stride마다만(리렌더/쓰기 5배↓ → 발열·배터리↓).
+      // 절전 모드: 화면 갱신을 stride마다만(리렌더 5배↓ → 발열·배터리↓).
       const eco = !!(ref.current.settings && ref.current.settings.ecoMode);
       const stride = eco ? 5 : 1;
       if (tickCount.current % stride === 0) {
@@ -160,28 +175,33 @@ export function useGame() {
           growth: Math.round(gainAcc.current.growth),
         });
         gainAcc.current = { currency: 0, growth: 0 };
-        save();
       }
-      // 약 30초마다 정상본 백업(손상 복구용) — 매 틱 쓰기 부담 회피.
-      if (tickCount.current % 30 === 0) saveBackup(serialize(ref.current));
+      // 약 30초마다 정상본 백업(손상 복구용)까지, 그 사이엔 액션이 있었거나 간격이 찼을 때만 저장.
+      if (tickCount.current % BACKUP_TICKS === 0) saveWithBackup();
+      else if (tickCount.current % SAVE_TICKS === 0
+        || (dirty.current && tickCount.current % stride === 0)) save();
       // rev를 올리지 않는다 → 비활성 화면은 리렌더 안 됨. setLastGain이 App만
       // 리렌더시켜 상단 자원바/방치 화면만 실시간 갱신.
     }, TICK_MS);
     return () => clearInterval(id);
-  }, [hydrated, bump, save]);
+  }, [hydrated, save, saveWithBackup]);
 
-  // 창 닫힘/숨김 시 저장 (웹)
+  // 앱이 뒤로 가거나 닫힐 때 바로 저장. 하이드레이트 전엔 새 게임 상태라 저장하면 세이브를 덮는다.
   useEffect(() => {
+    if (!hydrated) return;
+    if (Platform.OS !== 'web') {
+      const sub = AppState.addEventListener('change', (st) => { if (st !== 'active') saveWithBackup(); });
+      return () => sub.remove();
+    }
     const w = typeof globalThis !== 'undefined' ? globalThis : null;
     if (!w || !w.addEventListener) return;
-    const onHide = () => { save(); saveBackup(serialize(ref.current)); };
-    w.addEventListener('beforeunload', onHide);
-    w.addEventListener('visibilitychange', onHide);
+    w.addEventListener('beforeunload', saveWithBackup);
+    w.addEventListener('visibilitychange', saveWithBackup);
     return () => {
-      w.removeEventListener('beforeunload', onHide);
-      w.removeEventListener('visibilitychange', onHide);
+      w.removeEventListener('beforeunload', saveWithBackup);
+      w.removeEventListener('visibilitychange', saveWithBackup);
     };
-  }, [save]);
+  }, [hydrated, saveWithBackup]);
 
   const dismissOffline = useCallback(() => setOffline(null), []);
   // 오프라인 2배 수령 (광고 시청 등). 원본 gained 기준으로 1배 추가 지급 → 총 2배.
